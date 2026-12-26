@@ -5,6 +5,7 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 python3 -I "$ROOT/tests/test_oma_recover.py" || exit 1
+bash "$ROOT/tests/test_oma_partial_clone.sh" || exit 1
 T="$(mktemp -d)" && [ -n "$T" ] && [ -d "$T" ] || { echo "mktemp failed: no temp dir (disk full?)" >&2; exit 1; }  # (an empty $T would write the stubs into /bin)
 source "$ROOT/tests/oma_server.sh" || exit 1
 start_mock_desk

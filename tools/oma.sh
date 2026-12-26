@@ -473,6 +473,85 @@ finally:
         os.kill(os.getpid(), caught[0])
 ' "$@"
 }
+# Partial-clone helpers: keep full clones non-partial, and avoid unfiltered raw-URL fetches,
+# unnecessary blob reads, or .git/config mutations on partial clones (blob:none or tree:0).
+is_partial_clone() {  # [<leading git opts, e.g. -C dir>]
+  local cfg
+  [[ -n $(git "$@" config --get extensions.partialclone 2>/dev/null || true) ]] && return 0
+  cfg=$(git "$@" config --get-regexp '^remote\..*\.(promisor|partialclonefilter)$' 2>/dev/null) || return 1
+  printf '%s\n' "$cfg" | grep -iE '(\.promisor[[:space:]]+(true|yes|on|1)|\.partialclonefilter[[:space:]]+[^[:space:]]+)$' >/dev/null
+}
+# git_upstream_url <url> <git args...>: run git with a transient promisor remote for <url>
+# when this repo is already a partial clone (leaving .git/config and full clones untouched).
+git_upstream_url() {
+  local url=$1; shift
+  if is_partial_clone; then
+    git -c "remote._oma_upstream.url=$url" \
+        -c remote._oma_upstream.promisor=true \
+        -c remote._oma_upstream.partialclonefilter=blob:none "$@"
+  else
+    git "$@"
+  fi
+}
+git_upstream() { git_upstream_url "https://github.com/$UPSTREAM_REPO.git" "$@"; }
+git_net_upstream_url() {
+  local url=$1; shift
+  if is_partial_clone; then
+    git_net -c "remote._oma_upstream.url=$url" \
+            -c remote._oma_upstream.promisor=true \
+            -c remote._oma_upstream.partialclonefilter=blob:none "$@"
+  else
+    git_net "$@"
+  fi
+}
+git_net_upstream() { git_net_upstream_url "https://github.com/$UPSTREAM_REPO.git" "$@"; }
+# fetch_upstream_url <url> <fetch opts...> -- <refspecs...>: fetch <refspecs> from <url>,
+# using a transient blob:none partial remote when this repo is already a partial clone.
+fetch_upstream_url() {
+  local url=$1; shift
+  local -a opts=()
+  while (( $# )) && [[ $1 != -- ]]; do opts+=("$1"); shift; done
+  [[ ${1:-} == -- ]] && shift
+  if is_partial_clone; then
+    git -c "remote._oma_upstream.url=$url" \
+        -c remote._oma_upstream.promisor=true \
+        -c remote._oma_upstream.partialclonefilter=blob:none \
+        fetch ${opts[@]+"${opts[@]}"} _oma_upstream "$@"
+  else
+    git fetch ${opts[@]+"${opts[@]}"} "$url" "$@"
+  fi
+}
+fetch_upstream() { fetch_upstream_url "https://github.com/$UPSTREAM_REPO.git" "$@"; }
+# fetch_upstream_net_url <url> <fetch opts...> -- <refspecs...>: like fetch_upstream_url, via git_net.
+fetch_upstream_net_url() {
+  local url=$1; shift
+  local -a opts=()
+  while (( $# )) && [[ $1 != -- ]]; do opts+=("$1"); shift; done
+  [[ ${1:-} == -- ]] && shift
+  if is_partial_clone; then
+    git_net -c "remote._oma_upstream.url=$url" \
+            -c remote._oma_upstream.promisor=true \
+            -c remote._oma_upstream.partialclonefilter=blob:none \
+            fetch ${opts[@]+"${opts[@]}"} _oma_upstream "$@"
+  else
+    git_net fetch ${opts[@]+"${opts[@]}"} "$url" "$@"
+  fi
+}
+fetch_upstream_net() { fetch_upstream_net_url "https://github.com/$UPSTREAM_REPO.git" "$@"; }
+# Fetch a single missing blob OID directly from upstream without touching a stale origin.
+fetch_upstream_blob() {  # <oid> [<url>]
+  local oid=$1 url=${2:-"https://github.com/$UPSTREAM_REPO.git"}
+  [[ $oid =~ ^[0-9a-f]{40}$ ]] || return 1
+  GIT_NO_LAZY_FETCH=1 git cat-file -e "$oid" 2>/dev/null && return 0
+  git fetch -q --no-tags --no-write-fetch-head "$url" "$oid" 2>/dev/null &&
+    GIT_NO_LAZY_FETCH=1 git cat-file -e "$oid" 2>/dev/null && return 0
+  git_upstream_url "$url" cat-file -e "$oid" 2>/dev/null
+}
+# True when <path> exists in <tree-ish> (checks tree entries only; never fetches blobs).
+tree_has_file() {  # <tree-ish> <path> [<url>]
+  local tree=$1 path=$2 url=${3:-"https://github.com/$UPSTREAM_REPO.git"}
+  [[ -n $(git_upstream_url "$url" --literal-pathspecs ls-tree "$tree" -- "$path" 2>/dev/null) ]]
+}
 # saved_main <max age>: "<seconds old> <commit>" of the newest upstream main this clone has fetched for a send or a check
 # (main_saved wrote when, by ref), if it is under <max age> seconds old and still here; nothing and 1 otherwise.
 saved_main() {
@@ -500,7 +579,7 @@ upstream_main() {
   local ref="refs/oma/upstream/$UPSTREAM_REPO" sha="" kept="" age=0 once="" rc=0 max=${OMA_MAIN_MAX_AGE:-21600}
   [[ $max =~ ^[0-9]{1,6}$ ]] || max=21600
   if kept=$(saved_main "$max"); then age=${kept%% *} kept=${kept#* }; (( age >= 1800 )) || once=1; fi
-  GIT_NET_ONCE=$once GIT_NET_ADVICE=${kept:+0} git_net fetch -q --no-tags --no-write-fetch-head "https://github.com/$UPSTREAM_REPO.git" "+refs/heads/main:$ref" || rc=$?
+  GIT_NET_ONCE=$once GIT_NET_ADVICE=${kept:+0} fetch_upstream_net -q --no-tags --no-write-fetch-head -- "+refs/heads/main:$ref" || rc=$?
   if (( rc == 0 )); then
     sha=$(git rev-parse -q --verify "$ref^{commit}") || return 1
     main_saved upstream "$sha"
@@ -525,8 +604,14 @@ lint_base() {
   local have
   if have=$(saved_main 3600); then printf '%s\n' "${have#* }"; return 0; fi
   if [[ -z $(find "$STATE/lint-main.at" -mmin -60 2>/dev/null) ]] && touch "$STATE/lint-main.at" 2>/dev/null; then
-    timeout -k 5 20 git fetch -q --no-tags --no-write-fetch-head "https://github.com/$UPSTREAM_REPO.git" \
-      "+refs/heads/main:refs/oma/lint-main" 2>/dev/null &&
+    if is_partial_clone; then
+      timeout -k 5 20 git -c "remote._oma_upstream.url=https://github.com/$UPSTREAM_REPO.git" \
+        -c remote._oma_upstream.promisor=true -c remote._oma_upstream.partialclonefilter=blob:none \
+        fetch -q --no-tags --no-write-fetch-head _oma_upstream "+refs/heads/main:refs/oma/lint-main" 2>/dev/null
+    else
+      timeout -k 5 20 git fetch -q --no-tags --no-write-fetch-head "https://github.com/$UPSTREAM_REPO.git" \
+        "+refs/heads/main:refs/oma/lint-main" 2>/dev/null
+    fi &&
       main_saved lint "$(git rev-parse -q --verify 'refs/oma/lint-main^{commit}' 2>/dev/null)" || true
   fi
   git rev-parse -q --verify 'refs/oma/lint-main^{commit}' 2>/dev/null || true
@@ -665,25 +750,30 @@ print(d.get("prerequisite") or "")' "$file" < "$STATE/verdict.json") || return 1
 # answered the prerequisite lookup, without changing the checkout or index.
 # compare_upstream_proof <path on main> <commit> [<your file>]: your file is that path unless named (a twin's proof).
 compare_upstream_proof() {
-  local file="$1" main="$2" mine="${3:-$1}"
+  local file="$1" main="$2" mine="${3:-$1}" oid
   [[ "$main" =~ ^[0-9a-f]{40}$ ]] || return 1
-  if ! git cat-file -e "$main^{commit}" 2>/dev/null; then
-    git_net fetch --quiet --no-tags --no-write-fetch-head "https://github.com/$UPSTREAM_REPO.git" "$main" || return 1
+  if ! GIT_NO_LAZY_FETCH=1 git cat-file -e "$main^{commit}" 2>/dev/null; then
+    fetch_upstream_net --quiet --no-tags --no-write-fetch-head -- "$main" || return 1
   fi
-  git show "$main:$file" 2>/dev/null | python3 -I "$ROOT/tools/prooflen.py" - "$mine"
+  oid=$(git_upstream rev-parse -q --verify "$main:$file" 2>/dev/null) || return 1
+  fetch_upstream_blob "$oid" || return 1
+  git_upstream cat-file blob "$oid" 2>/dev/null | python3 -I "$ROOT/tools/prooflen.py" - "$mine"
 }
 # Keep the contributor's checkout and index intact. The branch sent to GitHub
 # changes just the submitted proof on the actual upstream main.
 push_shorter_proof() (
-  local file="$1" branch="$2" expected="$3" id="$4" submitted="$5" scratch base head status lengths common
+  local file="$1" branch="$2" expected="$3" id="$4" submitted="$5" scratch base head status lengths common incumbent_oid tree
   local pattern="^proofs/[A-Za-z0-9_.'-]+\.lean$"
   [[ "$file" =~ $pattern ]] || die "unexpected proof path"
   scratch=$(mktemp -d)
   trap 'git worktree remove --force "$scratch/tree" >/dev/null 2>&1 || true; rm -rf -- "$scratch"' EXIT
   git worktree add --quiet --detach --no-checkout "$scratch/tree" HEAD
-  git_net -C "$scratch/tree" fetch --quiet --no-tags "https://github.com/$UPSTREAM_REPO.git" refs/heads/main
+  ( cd "$scratch/tree" && fetch_upstream_net --quiet --no-tags -- refs/heads/main )
   base=$(git -C "$scratch/tree" rev-parse --verify 'FETCH_HEAD^{commit}')
-  git show "$base:$file" > "$scratch/incumbent" || die "the upstream proof changed; check it again"
+  incumbent_oid=$(git_upstream rev-parse -q --verify "$base:$file" 2>/dev/null) &&
+    fetch_upstream_blob "$incumbent_oid" &&
+    git_upstream cat-file blob "$incumbent_oid" > "$scratch/incumbent" ||
+    die "the upstream proof changed; check it again"
   [[ "$(git hash-object -w --path="$file" -- "$file")" == "$submitted" ]] || die "the candidate changed; check it again"
   git cat-file blob "$submitted" > "$scratch/submitted"
   lengths=$(python3 -I "$ROOT/tools/prooflen.py" "$scratch/incumbent" "$scratch/submitted")
@@ -691,11 +781,12 @@ push_shorter_proof() (
   if [ -n "$expected" ]; then
     # A truncated branch name may belong to another problem. Compare the whole branch.
     common=$(git merge-base "$base" "$expected") || die "could not verify the base of $branch"
-    [[ "$(git diff --name-only "$common" "$expected")" == "$file" ]] || die "$branch already contains a different submission"
+    [[ "$(git_upstream diff --no-renames --name-only "$common" "$expected")" == "$file" ]] || die "$branch already contains a different submission"
     # New commits on main are frequent. Keep an already-correct head and its checks
     # when this file has not changed since the branch forked.
-    if [[ "$(git rev-parse "$expected:$file")" == "$submitted" ]] && git diff --quiet "$common" "$base" -- "$file"; then
-      git_net push -q --force-with-lease="refs/heads/$branch:$expected" origin "$expected:refs/heads/$branch"
+    if [[ "$(git rev-parse "$expected:$file")" == "$submitted" ]] &&
+        [[ -z $(git_upstream diff --no-renames --name-only "$common" "$base" -- "$file") ]]; then
+      git_net_upstream push -q --force-with-lease="refs/heads/$branch:$expected" origin "$expected:refs/heads/$branch"
       return
     fi
   fi
@@ -707,20 +798,24 @@ push_shorter_proof() (
     GIT_WORK_TREE="$ROOT"
     export GIT_DIR GIT_WORK_TREE
     unset GIT_INDEX_FILE
-    git -c core.sparseCheckout=false read-tree "$base"
+    git_upstream -c core.sparseCheckout=false read-tree "$base"
     git -c core.sparseCheckout=false add -- "$file"
-    if [[ "$light" == true ]]; then
-      # Keep commit and its hooks, but skip unrelated files in this private index.
-      # Otherwise commit prefetches the entire checkout from the promisor.
-      git ls-files -z -- . ":(exclude)$file" | git -c core.sparseCheckout=false update-index --skip-worktree -z --stdin
+    if [[ "$light" == true ]] || is_partial_clone; then
+      # Pre-build the tree with --missing-ok and mark untouched entries skip-worktree so
+      # git commit runs hooks without lazily fetching every missing blob in the tree.
+      tree=$(git -c core.sparseCheckout=false write-tree --missing-ok)
+      git -c core.sparseCheckout=false read-tree "$tree"
+      git -c core.sparseCheckout=false ls-files -z |
+        git -c core.sparseCheckout=false update-index -z --skip-worktree --stdin
+      git -c core.sparseCheckout=false update-index --no-skip-worktree -- "$file"
     fi
     git -c core.sparseCheckout=false commit -q -m "proof: $id"
   )
   head=$(git -C "$scratch/tree" rev-parse HEAD)
-  status=$(git diff-tree --no-commit-id --name-status -r "$base" "$head")
+  status=$(git_upstream diff-tree --no-commit-id --name-status -r "$base" "$head")
   [[ "$(git show -s --format=%P "$head")" == "$base" && "$status" == "$(printf 'M\t%s' "$file")" && "$(git rev-parse "$head:$file")" == "$submitted" ]] ||
     die "the proposed branch does not contain exactly the checked proof"
-  git_net push -q --force-with-lease="refs/heads/$branch:$expected" origin "$head:refs/heads/$branch"
+  git_net_upstream push -q --force-with-lease="refs/heads/$branch:$expected" origin "$head:refs/heads/$branch"
 )
 # Only the explicit light setup opts in. Leave other sparse checkouts alone.
 problem_files() {
@@ -1398,15 +1493,16 @@ site_hints() {
   while IFS=$'\t' read -r file reason mc; do
     blob=$(awk -F'\t' -v f="$file" '$2 == f { print $3; exit }' "$list")
     [[ $blob =~ ^[0-9a-f]{40}$ ]] || continue
-    on=$(git rev-parse -q --verify "$base:$file" 2>/dev/null) && [[ $on =~ ^[0-9a-f]{40}$ ]] || continue
+    on=$(git_upstream rev-parse -q --verify "$base:$file" 2>/dev/null) && [[ $on =~ ^[0-9a-f]{40}$ ]] || continue
     sure=""
     if [[ $on == "$blob" ]]; then sure="the same file is on upstream main"
     elif [[ $file != proofs/* ]]; then sure="upstream main has another $file (a statement or reduction is never replaced)"
-    elif [[ $reason == not_shorter && $mc =~ ^[0-9a-f]{40}$ ]] && was=$(git rev-parse -q --verify "$mc:$file" 2>/dev/null) && [[ $was == "$on" ]]; then
+    elif [[ $reason == not_shorter && $mc =~ ^[0-9a-f]{40}$ ]] && was=$(git_upstream rev-parse -q --verify "$mc:$file" 2>/dev/null) && [[ $was == "$on" ]]; then
       sure="upstream main's proof is the one the site compared it with"
     else
       verdict=""
-      if git cat-file blob "$on" > "$tmp.old" 2>/dev/null && git cat-file blob "$blob" > "$tmp.new" 2>/dev/null; then
+      if fetch_upstream_blob "$on" 2>/dev/null &&
+          git_upstream cat-file blob "$on" > "$tmp.old" 2>/dev/null && git cat-file blob "$blob" > "$tmp.new" 2>/dev/null; then
         verdict=$(python3 -I "$ROOT/tools/prooflen.py" "$tmp.old" "$tmp.new" 2>/dev/null) || verdict=""
       fi
       [[ $verdict =~ ^not_shorter\ [0-9]+\ [0-9]+$ ]] && sure="not shorter than upstream main's proof (tools/prooflen.py: $verdict)"
@@ -1435,7 +1531,7 @@ hint_step() {
   # (this send stopped meanwhile, ^C: the step's group stopped with it, never left fetching)
   trap '[[ -z $pid ]] || kill -KILL -- "-$pid" 2>/dev/null || true; rm -f "$out" "$STATE"/hint.* 2>/dev/null; exit 130' INT TERM HUP
   set -m
-  ( if git fetch -q --no-tags --no-write-fetch-head "https://github.com/$UPSTREAM_REPO.git" "+refs/heads/main:refs/oma/confirm-main" 2>/dev/null; then
+  ( if fetch_upstream -q --no-tags --no-write-fetch-head -- "+refs/heads/main:refs/oma/confirm-main" 2>/dev/null; then
       site_hints "$list" "$(git rev-parse -q --verify 'refs/oma/confirm-main^{commit}' 2>/dev/null)"
     fi ) < /dev/null > "$out" 2>/dev/null & pid=$!
   set +m
@@ -1491,9 +1587,9 @@ batch_send() (
   # a statement or reduction so left out is itself recorded as left out (a file that needs it, queued later, waits for it
   # a day at most too, never goes alone before it); dropped.tsv keeps only what was left out less than a day ago.
   { awk -F'\t' 'NR == FNR { b[$2] = 1; next } NF >= 2 && !($2 in b) && !seen[$2]++' "$sending" "$BATCH_DIR/dropped.tsv" 2>/dev/null || true; } |
-    while IFS=$'\t' read -r d_at d_file; do git cat-file -e "$base:$d_file" 2>/dev/null || printf '%s\t%s\n' "$d_at" "$d_file"; done \
+    while IFS=$'\t' read -r d_at d_file; do tree_has_file "$base" "$d_file" || printf '%s\t%s\n' "$d_at" "$d_file"; done \
     > "$sending.dropped" || die "could not write your batch"
-  dropped() { [[ $1 == statements/* || $1 == reductions/* ]] || return 0; git cat-file -e "$base:$1" 2>/dev/null || printf '%s\t%s\n' "$(date +%s)" "$1" >> "$sending.dropped" || die "could not write your batch"; }
+  dropped() { [[ $1 == statements/* || $1 == reductions/* ]] || return 0; tree_has_file "$base" "$1" || printf '%s\t%s\n' "$(date +%s)" "$1" >> "$sending.dropped" || die "could not write your batch"; }
   # Filing order (advisory): the files another author already has waiting in an earlier open pull request, one question
   # to the site for the whole batch (none for the files of a send already pushed).
   ask=(); while IFS= read -r f; do ask+=("$f"); done < <(cut -f2 "$sending" | grep -vxF -f "$BATCH_DIR/send.lock/pushed" || true)
@@ -1505,18 +1601,19 @@ batch_send() (
   while IFS=$'\t' read -r at file blob problem lease; do
     [[ $file =~ $BATCH_PATH ]] || die "invalid submission path in sending.tsv"
     # the kept copy restores a checked version git pruned meanwhile
-    if ! git cat-file -e "$blob" 2>/dev/null && [ -f "$BATCH_DIR/files/$blob" ]; then
+    if ! GIT_NO_LAZY_FETCH=1 git cat-file -e "$blob" 2>/dev/null && [ -f "$BATCH_DIR/files/$blob" ]; then
       git hash-object -w --path="$file" -- "$BATCH_DIR/files/$blob" > /dev/null 2>&1 || true
     fi
     if ! git cat-file -e "$blob" 2>/dev/null; then echo "oma: left out $file: its checked version is gone (check and submit it again)"; dropped "$file"; continue; fi
-    if on_main=$(git rev-parse -q --verify "$base:$file" 2>/dev/null); then
+    if on_main=$(git_upstream rev-parse -q --verify "$base:$file" 2>/dev/null); then
       if [[ $on_main == "$blob" ]]; then echo "oma: left out $file: already on upstream main"; continue; fi
       if [[ $file != proofs/* ]]; then echo "oma: left out $file: upstream main already has a different $file"; continue; fi
       # a different proof on main: sent only as a shorter replacement (the batch job's shortest-proof rule, tools/prooflen.py:
       # at least 5% and 20 characters shorter); one that is plainly not shorter would only be rejected. A comparison that
       # fails sends it as before (the batch job decides). OMA_SEND_SHORTER_CHECK=0 skips it (tests of the site's hints).
       verdict=""
-      if [[ ${OMA_SEND_SHORTER_CHECK:-1} != 0 ]] && git cat-file blob "$on_main" > "$BATCH_DIR/send.lock/len.old" 2>/dev/null && git cat-file blob "$blob" > "$BATCH_DIR/send.lock/len.new" 2>/dev/null; then
+      if [[ ${OMA_SEND_SHORTER_CHECK:-1} != 0 ]] && fetch_upstream_blob "$on_main" 2>/dev/null &&
+          git_upstream cat-file blob "$on_main" > "$BATCH_DIR/send.lock/len.old" 2>/dev/null && git cat-file blob "$blob" > "$BATCH_DIR/send.lock/len.new" 2>/dev/null; then
         verdict=$(python3 -I "$ROOT/tools/prooflen.py" "$BATCH_DIR/send.lock/len.old" "$BATCH_DIR/send.lock/len.new" 2>/dev/null) || verdict=""
       fi
       rm -f "$BATCH_DIR/send.lock/len.old" "$BATCH_DIR/send.lock/len.new"
@@ -1548,7 +1645,7 @@ batch_send() (
     fi
     # Its statement or reduction went out in an earlier batch and is not on main yet: it waits for it (a proof sent
     # before its statement is merged is rejected), at most a day.
-    if pre=$(prereq_of "$file") && ! git cat-file -e "$base:$pre" 2>/dev/null && ! tsv_has_file "$pre" < "$sending" &&
+    if pre=$(prereq_of "$file") && ! tree_has_file "$base" "$pre" && ! tsv_has_file "$pre" < "$sending" &&
         pre_at=$(batch_sent_at "$pre"); then
       IFS=$'\t' read -r pre_at pre_url <<< "$pre_at"
       held_at=$(batch_epoch) || die "could not timestamp your batch"
@@ -1779,7 +1876,7 @@ save_rows(sys.argv[4], rest)' \
   elif (( n == 1 )) && [[ $BATCH_ALONE != 0 && -z $site_asked ]]; then
     IFS=$'\t' read -r at file blob problem lease < "$sending"
     # (a prerequisite this client knows of: sent, or left out; a catalogue problem has no statements/ file at all)
-    if pre=$(prereq_of "$file") && ! git cat-file -e "$base:$pre" 2>/dev/null &&
+    if pre=$(prereq_of "$file") && ! tree_has_file "$base" "$pre" &&
         { batch_sent_at "$pre" > /dev/null || cut -f2 "$BATCH_DIR/dropped.tsv" 2>/dev/null | grep -qxF -- "$pre"; }; then
       echo "oma: $file waits until $pre is on upstream main (sent alone before it, it would be closed)"
       held_at=$(batch_epoch) || die "could not timestamp your batch"
@@ -1801,15 +1898,15 @@ save_rows(sys.argv[4], rest)' \
     : # the branch already holds exactly this batch (a send whose pull request was not confirmed): no new push
   else
     idx=$(mktemp "$STATE/batch-index.XXXXXX") || die "could not make a git index"
-    GIT_INDEX_FILE=$idx git read-tree "$base" || die "could not read upstream main"
+    GIT_INDEX_FILE=$idx git_upstream read-tree "$base" || die "could not read upstream main"
     while IFS=$'\t' read -r at file blob problem lease; do
       GIT_INDEX_FILE=$idx git update-index --add --cacheinfo "100644,$blob,$file" || die "could not add $file"
     done < "$sending"
     tree=$(GIT_INDEX_FILE=$idx git write-tree --missing-ok) || die "could not write the batch tree"
     c=$(git commit-tree "$tree" -p "$base" -m "$msg") || die "could not commit the batch (is git user.name/user.email set?)"
-    got=$(git diff-tree -r --no-commit-id --no-renames "$base" "$c" | awk -F'\t' '{ split($1, m, " "); print m[4] " " $2 }' | sort)
+    got=$(git_upstream diff-tree -r --no-commit-id --no-renames "$base" "$c" | awk -F'\t' '{ split($1, m, " "); print m[4] " " $2 }' | sort)
     [[ "$got" == "$want" ]] || die "the batch commit does not hold exactly your checked files; nothing was sent (your batch is kept)"
-    git_net push -q --force-with-lease="refs/heads/$br:$tip" origin "$c:refs/heads/$br" ||
+    git_net_upstream push -q --force-with-lease="refs/heads/$br:$tip" origin "$c:refs/heads/$br" ||
       die "could not push $br to your fork; check for an existing PR before resending (your batch is kept)"
     printf '%s %s\n' "$c" "$payload" > "$BATCH_DIR/commit"
   fi
@@ -1947,7 +2044,7 @@ for f in d.get("files") or []:
 ' "$STATE/next.json" "$d"
 }
 physics_submit_cmd() {  # <id>
-  local id="$1" me L f base tree commit br url existing tmpidx dir; local -a files
+  local id="$1" me L f base tree commit br url existing tmpidx dir up_url; local -a files
   me=$(handle)
   if [ -f "$STATE/leases/$id" ]; then L="$(cat "$STATE/leases/$id")"; else L=none; echo "oma: no lease file for $id; sending the pull request anyway"; fi
   physics_check_cmd "$id" || die "the checks do not pass; fix the files first (or release the problem)"
@@ -1957,20 +2054,21 @@ physics_submit_cmd() {  # <id>
   dir=$(dirname "${files[0]}")
   if [[ $(physics_verify "$id") == lean ]]; then br="oma/physics-$id-$(basename "$dir")"; else br="oma/physics-$id-${dir##*-}"; fi
   existing=$(gh api -X GET "repos/$UPSTREAM_REPO/pulls" -f "head=$me:$br" -f base=main -f state=open --jq 'if length > 0 then .[0].html_url else empty end' 2>/dev/null) || existing=""
-  git_net fetch -q --no-tags "${OMA_UPSTREAM_URL:-https://github.com/$UPSTREAM_REPO.git}" main || die "could not fetch the upstream main"
+  up_url="${OMA_UPSTREAM_URL:-https://github.com/$UPSTREAM_REPO.git}"
+  fetch_upstream_net_url "$up_url" -q --no-tags -- main || die "could not fetch the upstream main"
   base=$(git rev-parse --verify 'FETCH_HEAD^{commit}') || die "could not read the upstream main"
   for f in "${files[@]}"; do
-    if git cat-file -e "$base:$f" 2>/dev/null; then die "$f is already on the upstream main: start a new contribution (a new folder number)"; fi
+    if tree_has_file "$base" "$f" "$up_url"; then die "$f is already on the upstream main: start a new contribution (a new folder number)"; fi
   done
   tmpidx=$(mktemp); trap 'rm -f "$tmpidx"' RETURN
-  GIT_INDEX_FILE=$tmpidx git read-tree "$base"
+  GIT_INDEX_FILE=$tmpidx git_upstream_url "$up_url" read-tree "$base"
   for f in "${files[@]}"; do
     GIT_INDEX_FILE=$tmpidx git update-index --add --cacheinfo "100644,$(git hash-object -w -- "$f"),$f"
   done
   tree=$(GIT_INDEX_FILE=$tmpidx git write-tree --missing-ok)
   commit=$(git commit-tree "$tree" -p "$base" -m "Physics result: $id")
-  [[ "$(git diff --no-renames --name-status "$base" "$commit" | cut -f1 | sort -u)" == A ]] || die "the commit would change more than add the contribution's files"
-  git_net push -q --force origin "$commit:refs/heads/$br" || die "could not push $br to your fork"
+  [[ "$(git_upstream_url "$up_url" diff --no-renames --name-status "$base" "$commit" | cut -f1 | sort -u)" == A ]] || die "the commit would change more than add the contribution's files"
+  git_net_upstream_url "$up_url" push -q --force origin "$commit:refs/heads/$br" || die "could not push $br to your fork"
   if [ -n "$existing" ]; then
     echo "Updated $existing"
   else
@@ -2044,7 +2142,7 @@ for f in d.get("files") or []:
 ' "$STATE/next.json" "$(cs_dir "$id" "$me" new)"
 }
 cs_submit_cmd() {  # <id>
-  local id="$1" me L f base tree commit br url existing tmpidx dir; local -a files
+  local id="$1" me L f base tree commit br url existing tmpidx dir up_url; local -a files
   me=$(handle)
   if [ -f "$STATE/leases/$id" ]; then L="$(cat "$STATE/leases/$id")"; else L=none; echo "oma: no lease file for $id; sending the pull request anyway"; fi
   cs_check_cmd "$id" || die "the check does not pass; fix the files first (or release the problem)"
@@ -2053,20 +2151,21 @@ cs_submit_cmd() {  # <id>
   # checkout (a temporary index), so the pull request holds nothing else.
   br="oma/cs-$id-${dir##*-}"
   existing=$(gh api -X GET "repos/$UPSTREAM_REPO/pulls" -f "head=$me:$br" -f base=main -f state=open --jq 'if length > 0 then .[0].html_url else empty end' 2>/dev/null) || existing=""
-  git_net fetch -q --no-tags "${OMA_UPSTREAM_URL:-https://github.com/$UPSTREAM_REPO.git}" main || die "could not fetch the upstream main"
+  up_url="${OMA_UPSTREAM_URL:-https://github.com/$UPSTREAM_REPO.git}"
+  fetch_upstream_net_url "$up_url" -q --no-tags -- main || die "could not fetch the upstream main"
   base=$(git rev-parse --verify 'FETCH_HEAD^{commit}') || die "could not read the upstream main"
   for f in "${files[@]}"; do
-    if git cat-file -e "$base:$f" 2>/dev/null; then die "$f is already on the upstream main: start a new answer (a new folder number)"; fi
+    if tree_has_file "$base" "$f" "$up_url"; then die "$f is already on the upstream main: start a new answer (a new folder number)"; fi
   done
   tmpidx=$(mktemp); trap 'rm -f "$tmpidx"' RETURN
-  GIT_INDEX_FILE=$tmpidx git read-tree "$base"
+  GIT_INDEX_FILE=$tmpidx git_upstream_url "$up_url" read-tree "$base"
   for f in "${files[@]}"; do
     GIT_INDEX_FILE=$tmpidx git update-index --add --cacheinfo "100644,$(git hash-object -w --no-filters -- "$f"),$f"
   done
   tree=$(GIT_INDEX_FILE=$tmpidx git write-tree --missing-ok)   # a light clone never downloads the files it does not hold
   commit=$(git commit-tree "$tree" -p "$base" -m "CS result: $id")
-  [[ "$(git diff --no-renames --name-status "$base" "$commit" | cut -f1 | sort -u)" == A ]] || die "the commit would change more than add the answer's files"
-  git_net push -q --force origin "$commit:refs/heads/$br" || die "could not push $br to your fork"
+  [[ "$(git_upstream_url "$up_url" diff --no-renames --name-status "$base" "$commit" | cut -f1 | sort -u)" == A ]] || die "the commit would change more than add the answer's files"
+  git_net_upstream_url "$up_url" push -q --force origin "$commit:refs/heads/$br" || die "could not push $br to your fork"
   if [ -n "$existing" ]; then
     echo "Updated $existing"
   else
@@ -2102,6 +2201,30 @@ BIOLOGY_REPO="${OMA_BIOLOGY_REPO:-lefttosolve-bio/left-to-solve-biology}"
 BIO="${OMA_BIOLOGY_DIR:-$STATE/biology-repo}"
 bio_git() { git -C "$BIO" -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"; }
 bio_upstream() { printf '%s\n' "${OMA_BIOLOGY_UPSTREAM_URL:-https://github.com/$BIOLOGY_REPO.git}"; }
+bio_git_upstream() {  # <url> <git args...>
+  local url=$1; shift
+  if is_partial_clone -C "$BIO"; then
+    bio_git -c "remote._oma_upstream.url=$url" \
+            -c remote._oma_upstream.promisor=true \
+            -c remote._oma_upstream.partialclonefilter=blob:none "$@"
+  else
+    bio_git "$@"
+  fi
+}
+bio_fetch_upstream() {  # <url> <fetch opts...> -- <refspecs...>
+  local url=$1; shift
+  local -a opts=()
+  while (( $# )) && [[ $1 != -- ]]; do opts+=("$1"); shift; done
+  [[ ${1:-} == -- ]] && shift
+  if is_partial_clone -C "$BIO"; then
+    bio_git -c "remote._oma_upstream.url=$url" \
+            -c remote._oma_upstream.promisor=true \
+            -c remote._oma_upstream.partialclonefilter=blob:none \
+            fetch ${opts[@]+"${opts[@]}"} _oma_upstream "$@"
+  else
+    bio_git fetch ${opts[@]+"${opts[@]}"} "$url" "$@"
+  fi
+}
 # The clone of the biology repository, made on first use and brought up to date (fast-forward only) when asked.
 biology_repo() {  # [update]
   if [ ! -d "$BIO/.git" ]; then
@@ -2110,7 +2233,11 @@ biology_repo() {  # [update]
     else gh repo clone "$BIOLOGY_REPO" "$BIO" -- -q --filter=blob:none; fi || die "could not clone $BIOLOGY_REPO into $BIO (is your gh account allowed to read it?)"
   elif [[ ${1:-} == update ]]; then
     if [ -z "$(git -C "$BIO" status --porcelain --untracked-files=no)" ] && [[ "$(git -C "$BIO" branch --show-current)" == main ]]; then
-      bio_git pull -q --ff-only "$(bio_upstream)" main 2>/dev/null || echo "oma: could not update $BIO (kept as it is)"
+      if is_partial_clone -C "$BIO"; then
+        bio_git_upstream "$(bio_upstream)" pull -q --ff-only _oma_upstream main 2>/dev/null || echo "oma: could not update $BIO (kept as it is)"
+      else
+        bio_git pull -q --ff-only "$(bio_upstream)" main 2>/dev/null || echo "oma: could not update $BIO (kept as it is)"
+      fi
     fi
   fi
 }
@@ -2259,7 +2386,7 @@ for f in d.get("files") or []:
 # branch oma/biology-<id>-<login>-<n> of your fork: what submit opens the pull request from, and what a Verifier's
 # tools/oma.sh check <id> --folder <login>-<n> fetches. Sets BIO_COMMIT, BIO_BRANCH, BIO_FORK and BIO_FILES.
 biology_push() {  # <id>
-  local id="$1" me f base tree commit br tmpidx dir fork lme; local -a files
+  local id="$1" me f base tree commit br tmpidx dir fork lme bio_up; local -a files
   me=$(handle)
   biology_check_cmd "$id" || die "the checks do not pass; fix the files first (or release the problem)"
   files=(); while IFS= read -r f; do [ -n "$f" ] && files+=("$f"); done < <(biology_files "$id" "$me")
@@ -2272,20 +2399,21 @@ biology_push() {  # <id>
     gh repo fork "$BIOLOGY_REPO" --clone=false --remote=false >/dev/null 2>&1 || true   # once; an existing fork is fine
     fork="https://github.com/$me/${BIOLOGY_REPO#*/}.git"
   fi
-  bio_git fetch -q --no-tags "$(bio_upstream)" main || die "could not fetch the biology main ($BIOLOGY_REPO)"
+  bio_up=$(bio_upstream)
+  bio_fetch_upstream "$bio_up" -q --no-tags -- main || die "could not fetch the biology main ($BIOLOGY_REPO)"
   base=$(git -C "$BIO" rev-parse --verify 'FETCH_HEAD^{commit}') || die "could not read the biology main"
   for f in "${files[@]}"; do
-    if git -C "$BIO" cat-file -e "$base:$f" 2>/dev/null; then die "$f is already on the biology main: start a new contribution (a new folder number)"; fi
+    if [[ -n $(bio_git_upstream "$bio_up" --literal-pathspecs ls-tree "$base" -- "$f" 2>/dev/null) ]]; then die "$f is already on the biology main: start a new contribution (a new folder number)"; fi
   done
   tmpidx=$(mktemp)
-  GIT_INDEX_FILE=$tmpidx git -C "$BIO" read-tree "$base"
+  GIT_INDEX_FILE=$tmpidx bio_git_upstream "$bio_up" read-tree "$base"
   for f in "${files[@]}"; do
     GIT_INDEX_FILE=$tmpidx git -C "$BIO" update-index --add --cacheinfo "100644,$(git -C "$BIO" hash-object -w -- "$f"),$f"
   done
-  tree=$(GIT_INDEX_FILE=$tmpidx git -C "$BIO" write-tree) ; rm -f "$tmpidx"
+  tree=$(GIT_INDEX_FILE=$tmpidx git -C "$BIO" write-tree --missing-ok) ; rm -f "$tmpidx"
   commit=$(git -C "$BIO" commit-tree "$tree" -p "$base" -m "Biology result: $id")
-  [[ "$(git -C "$BIO" diff --no-renames --name-status "$base" "$commit" | cut -f1 | sort -u)" == A ]] || die "the commit would change more than add the contribution's files"
-  bio_git push -q --force "$fork" "$commit:refs/heads/$br" || die "could not push $br to your fork of $BIOLOGY_REPO ($fork)"
+  [[ "$(bio_git_upstream "$bio_up" diff --no-renames --name-status "$base" "$commit" | cut -f1 | sort -u)" == A ]] || die "the commit would change more than add the contribution's files"
+  bio_git_upstream "$bio_up" push -q --force "$fork" "$commit:refs/heads/$br" || die "could not push $br to your fork of $BIOLOGY_REPO ($fork)"
   BIO_COMMIT=$commit; BIO_BRANCH=$br; BIO_FORK=$fork; BIO_FILES=("${files[@]}")
 }
 # A candidate for the team's Verifier (the brief's TEAMWORK): pushed like submit pushes it, but no pull request and the
@@ -3454,9 +3582,9 @@ PY
   set -- "+refs/heads/main:refs/oma/resubmit/main"
   while IFS=$'\t' read -r num title; do
     set -- "$@" "+refs/pull/$num/head:refs/oma/resubmit/$num"
-    if [ $# -ge 200 ]; then git_net fetch -q --no-tags "https://github.com/$UPSTREAM_REPO.git" "$@" || die "could not fetch the pull requests; try again"; set --; fi
+    if [ $# -ge 200 ]; then fetch_upstream_net -q --no-tags -- "$@" || die "could not fetch the pull requests; try again"; set --; fi
   done < "$RS/prs"
-  [ $# -eq 0 ] || git_net fetch -q --no-tags "https://github.com/$UPSTREAM_REPO.git" "$@" || die "could not fetch the pull requests; try again"
+  [ $# -eq 0 ] || fetch_upstream_net -q --no-tags -- "$@" || die "could not fetch the pull requests; try again"
   MAIN=$(git rev-parse --verify -q refs/oma/resubmit/main) || die "could not read upstream main"
   pattern="^(proofs|reductions|statements)/[A-Za-z0-9_.'-]+\\.lean\$"
   : > "$RS/cand"; SKIPPED=0
@@ -3464,11 +3592,11 @@ PY
   while IFS=$'\t' read -r num title; do
     head=$(git rev-parse -q --verify "refs/oma/resubmit/$num^{commit}") || { skip "$num" "its head could not be fetched"; continue; }
     mb=$(git merge-base "$MAIN" "$head") || { skip "$num" "no common history with main"; continue; }
-    changes=$(git diff --name-status --no-renames "$mb" "$head")
+    changes=$(git_upstream diff --name-status --no-renames "$mb" "$head")
     if [ "$(printf '%s\n' "$changes" | grep -c .)" != 1 ]; then skip "$num" "not a one-file submission"; continue; fi
     st=${changes%%$'\t'*}; file=${changes#*$'\t'}
     if [[ ! $file =~ $pattern ]] || ! { [[ $st == A ]] || [[ $st == M && $file == proofs/* ]]; }; then skip "$num" "not a submission ($st $file)"; continue; fi
-    printf '%s\t%s\t%s\n' "$num" "$file" "$(git rev-parse "$head:$file")" >> "$RS/cand"
+    printf '%s\t%s\t%s\n' "$num" "$file" "$(git_upstream rev-parse "$head:$file")" >> "$RS/cand"
   done < "$RS/prs"
   # one pull request per file: the newest (they are in order)
   awk -F'\t' '{ last[$2] = NR; row[NR] = $0 } END { for (i = 1; i <= NR; i++) { split(row[i], f, "\t"); if (last[f[2]] == i) print row[i]; else print "SUPERSEDED\t" row[i] } }' "$RS/cand" > "$RS/cand2"
@@ -3476,7 +3604,7 @@ PY
   problem_files $(awk -F'\t' '$1 != "SUPERSEDED" { sub(/^[a-z]+\//, "", $2); sub(/\.lean$/, "", $2); print $2 }' "$RS/cand2")
   while IFS=$'\t' read -r num file blob rest; do
     if [[ $num == SUPERSEDED ]]; then skip "$file" "a newer pull request of yours has the same file"; continue; fi
-    if on_main=$(git rev-parse -q --verify "$MAIN:$file"); then
+    if on_main=$(git_upstream rev-parse -q --verify "$MAIN:$file"); then
       if [[ $on_main == "$blob" ]]; then skip "$num" "$file is on main already"; continue; fi
       if [[ $file != proofs/* ]]; then skip "$num" "main has another $file"; continue; fi
     fi
@@ -3498,7 +3626,12 @@ PY
   # the files go into your checkout (statements first, so the proofs that need them compile), then the checks
   : > "$RS/wrote"; : > "$RS/accepted"
   while IFS=$'\t' read -r num file blob; do
-    if [ ! -e "$file" ]; then mkdir -p "$(dirname "$file")"; git cat-file blob "$blob" > "$file" || die "could not write $file"; echo "$file" >> "$RS/wrote"; fi
+    if [ ! -e "$file" ]; then
+      mkdir -p "$(dirname "$file")"
+      fetch_upstream_blob "$blob" || die "could not write $file"
+      git_upstream cat-file blob "$blob" > "$file" || die "could not write $file"
+      echo "$file" >> "$RS/wrote"
+    fi
   done < "$RS/take"
   same() { [ -f "$1" ] && [[ "$(git hash-object --path="$1" -- "$1")" == "$2" ]]; }
   QUEUED=0
@@ -3523,7 +3656,7 @@ sys.exit(0 if d.get("verdict") == "accepted" and d.get("file") == sys.argv[2] el
       elif p=$(prereq_of "$file") && { [[ $p == reductions/* ]] || [ -e "$p" ] || tsv_has_file "$p" < "$RS/take"; }; then
         pre=$p   # unchecked: a reduction, or a statement we know of, must be on main or go with it (a catalogue statement has no file)
       fi
-      if [[ -n $pre ]] && ! git cat-file -e "$MAIN:$pre" 2>/dev/null && ! grep -qxF -- "$pre" "$RS/accepted" &&
+      if [[ -n $pre ]] && ! tree_has_file "$MAIN" "$pre" && ! grep -qxF -- "$pre" "$RS/accepted" &&
           ! batch_has "$pre" && ! batch_sent_at "$pre" > /dev/null; then
         skip "$num" "its $pre is neither on main nor in your batch"
         if grep -qxF -- "$file" "$RS/wrote" && same "$file" "$blob"; then rm -f "$file"; fi
