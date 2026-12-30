@@ -15,6 +15,7 @@ pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1"; FAILS=$((FAILS+1)); }
 check() { if eval "$2"; then pass "$1"; else fail "$1"; fi; }
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+export OMA_FIRST_SEND=0
 
 # Local bare upstream (with allowFilter=true, as GitHub supports) and two fork remotes:
 # - origin-synced.git: up to date with upstream/main (so even git push needs 0 lazy fetches)
