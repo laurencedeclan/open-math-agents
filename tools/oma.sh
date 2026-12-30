@@ -307,9 +307,10 @@ def rest(seconds, p=None):
 
 def unlock(command, since):
     """A git that had to be killed leaves the lock of the ref it was writing. Only this script writes refs/oma/."""
+    other_repo = any(a == "-C" or a.startswith("--git-dir") or a.startswith("--work-tree") for a in top)
     for a in command:
         ref = a.partition(":")[2]
-        if ref.startswith("refs/oma/") and not top:
+        if ref.startswith("refs/oma/") and not other_repo:
             path = subprocess.run(["git", "rev-parse", "--git-path", ref + ".lock"], stdout=subprocess.PIPE).stdout.decode().strip()
             try:
                 if path and os.path.getmtime(path) >= since - 2:
